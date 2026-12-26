@@ -1,6 +1,8 @@
 import asyncio
+import glob
 import json
 import os
+import random
 import subprocess
 import time
 import urllib.parse
@@ -12,13 +14,14 @@ from google.genai import errors
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
-from PIL import Image, ImageDraw, ImageFont
 
 # ---------------- CONFIG ----------------
 TRENDS_RSS_URL = "https://trends.google.com/trending/rss?geo=IN"
 USED_TOPICS_FILE = "used_topics.json"
+STOCK_CLIPS_DIR = "stock_clips"
 VOICE = "en-IN-NeerjaNeural"
 PRIVACY_STATUS = os.getenv("YT_PRIVACY", "private")
+PIXABAY_API_KEY = os.getenv("PIXABAY_API_KEY", "").strip()
 GEMINI_MODELS = [
     "gemini-3.6-flash",
     "gemini-2.5-flash",
@@ -65,10 +68,10 @@ Return ONLY valid JSON with this exact structure (no markdown fences):
   "tags": ["tag1", "tag2", "tag3", "Shorts"],
   "narration": "A crisp 90-to-110 word voiceover script. Start with a strong hook. No stage directions, no emojis.",
   "scenes": [
-    "Visual prompt 1 (vertical 9:16, cinematic, no text)",
-    "Visual prompt 2 (vertical 9:16, cinematic, no text)",
-    "Visual prompt 3 (vertical 9:16, cinematic, no text)",
-    "Visual prompt 4 (vertical 9:16, cinematic, no text)"
+    "Simple 2-4 word stock video search query for scene 1 (e.g. city traffic night)",
+    "Simple 2-4 word stock video search query for scene 2 (e.g. modern office screens)",
+    "Simple 2-4 word stock video search query for scene 3 (e.g. people talking crowd)",
+    "Simple 2-4 word stock video search query for scene 4 (e.g. sunrise over mountains)"
   ]
 }}
 """
@@ -138,34 +141,124 @@ async def generate_voice_and_subs(text, mp3_path, srt_path):
     sub_file.write(srt_content + "\n")
 
 
-def generate_scene_image(prompt, out_path, index, fallback_title):
-  print(f"Generating scene image {index}...")
-  try:
-    encoded = urllib.parse.quote(prompt)
-    url = (
-        f"https://image.pollinations.ai/prompt/{encoded}"
-        "?width=720&height=1280&nologo=true"
-    )
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-      data = resp.read()
-    if len(data) > 5000:
-      with open(out_path, "wb") as f:
-        f.write(data)
-      return
-  except Exception as e:
-    print(f"Image {index} API failed ({e}), using fallback slide.")
+def _clean_query(query_text):
+  words = [
+      w.strip(".,!?:;\"'()[]{}").lower()
+      for w in query_text.split()
+  ]
+  kept = [w for w in words if w.isalpha() and len(w) > 1]
+  return " ".join(kept[:4]) if kept else "abstract motion background"
 
-  img = Image.new("RGB", (720, 1280), color=(18, 22, 34))
-  draw = ImageDraw.Draw(img)
+
+def _download_pixabay_clip(query, raw_mp4_path):
+  if not PIXABAY_API_KEY:
+    return False
+  q = urllib.parse.quote(_clean_query(query))
+  url = (
+      f"https://pixabay.com/api/videos/?key={PIXABAY_API_KEY}"
+      f"&q={q}&per_page=5&safesearch=true"
+  )
+  req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+  with urllib.request.urlopen(req, timeout=20) as resp:
+    data = json.loads(resp.read().decode("utf-8"))
+
+  hits = data.get("hits") or []
+  if not hits:
+    return False
+
+  hit = random.choice(hits[:3])
+  videos = hit.get("videos") or {}
+  for size_key in ("medium", "large", "small"):
+    info = videos.get(size_key) or {}
+    video_url = info.get("url")
+    if video_url:
+      v_req = urllib.request.Request(
+          video_url, headers={"User-Agent": "Mozilla/5.0"}
+      )
+      with urllib.request.urlopen(v_req, timeout=35) as v_resp:
+        content = v_resp.read()
+      if len(content) > 50000:
+        with open(raw_mp4_path, "wb") as f:
+          f.write(content)
+        return True
+  return False
+
+
+def _pick_local_stock_clip():
+  if not os.path.isdir(STOCK_CLIPS_DIR):
+    return None
+  candidates = []
+  for ext in ("*.mp4", "*.mov", "*.webm"):
+    candidates.extend(glob.glob(os.path.join(STOCK_CLIPS_DIR, ext)))
+  return random.choice(candidates) if candidates else None
+
+
+def _prepare_scene_clip(scene_query, index, clip_duration, out_clip_path):
+  """Downloads or selects a real video clip and formats it to vertical 720x1280."""
+  raw_path = f"raw_scene_{index}.mp4"
+  source_video = None
+
   try:
-    font = ImageFont.truetype(
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 44
+    if _download_pixabay_clip(scene_query, raw_path):
+      source_video = raw_path
+  except Exception as e:
+    print(f"Scene {index + 1} Pixabay fetch skipped ({e}).")
+
+  if not source_video:
+    source_video = _pick_local_stock_clip()
+
+  vf = (
+      "scale=720:1280:force_original_aspect_ratio=increase,"
+      "crop=720:1280,fps=30,format=yuv420p"
+  )
+
+  if source_video:
+    print(f"Scene {index + 1}: using real video clip ({source_video})")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-stream_loop",
+            "-1",
+            "-i",
+            source_video,
+            "-t",
+            f"{clip_duration:.2f}",
+            "-vf",
+            vf,
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            out_clip_path,
+        ],
+        check=True,
     )
-  except Exception:
-    font = ImageFont.load_default()
-  draw.text((60, 560), fallback_title[:40], fill=(245, 245, 245), font=font)
-  img.save(out_path)
+  else:
+    print(f"Scene {index + 1}: no stock video found, generating dark gradient clip.")
+    colors = ["0x0f172a", "0x1e1b4b", "0x042f2e", "0x27130c"]
+    bg = colors[index % len(colors)]
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c={bg}:s=720x1280:r=30:d={clip_duration:.2f}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            out_clip_path,
+        ],
+        check=True,
+    )
 
 
 def get_audio_duration(mp3_path):
@@ -187,47 +280,28 @@ def get_audio_duration(mp3_path):
   return float(result.stdout.strip())
 
 
-def build_video(images, mp3_path, srt_path, out_mp4):
-  print("Building video clips...")
+def build_video(scenes, mp3_path, srt_path, out_mp4):
   duration = get_audio_duration(mp3_path)
-  per_scene = duration / len(images)
-  fps = 30
-  frames = int(per_scene * fps) + 1
+  per_scene = duration / len(scenes)
 
   clip_paths = []
-  for i, img in enumerate(images):
-    clip = f"clip_{i}.mp4"
-    clip_paths.append(clip)
-    vf = (
-        f"scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,"
-        f"zoompan=z='min(zoom+0.0008,1.12)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=720x1280:fps={fps}"
-    )
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-loop",
-            "1",
-            "-i",
-            img,
-            "-vf",
-            vf,
-            "-t",
-            f"{per_scene:.2f}",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            clip,
-        ],
-        check=True,
-    )
+  for i, scene_query in enumerate(scenes):
+    clip_path = f"clip_{i}.mp4"
+    _prepare_scene_clip(scene_query, i, per_scene, clip_path)
+    clip_paths.append(clip_path)
 
   with open("concat.txt", "w", encoding="utf-8") as f:
     for c in clip_paths:
       f.write(f"file '{c}'\n")
 
-  print("Merging audio, subtitles, and video...")
+  print("Merging clips, voiceover, and subtitles...")
+  subtitle_filter = ""
+  if os.path.exists(srt_path) and os.path.getsize(srt_path) > 0:
+    subtitle_filter = (
+        f",subtitles={srt_path}:force_style='FontSize=18,PrimaryColour=&H00FFFFFF,"
+        "OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=80'"
+    )
+
   cmd = [
       "ffmpeg",
       "-y",
@@ -239,15 +313,12 @@ def build_video(images, mp3_path, srt_path, out_mp4):
       "concat.txt",
       "-i",
       mp3_path,
-  ]
-  if os.path.exists(srt_path) and os.path.getsize(srt_path) > 0:
-    cmd += [
-        "-vf",
-        f"subtitles={srt_path}:force_style='FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=80'",
-    ]
-  cmd += [
+      "-vf",
+      f"scale=720:1280{subtitle_filter}",
       "-c:v",
       "libx264",
+      "-preset",
+      "veryfast",
       "-c:a",
       "aac",
       "-shortest",
@@ -303,13 +374,8 @@ def main():
       generate_voice_and_subs(meta["narration"], "voice.mp3", "subs.srt")
   )
 
-  img_paths = []
-  for i, scene_prompt in enumerate(meta["scenes"][:4]):
-    path = f"scene_{i}.jpg"
-    generate_scene_image(scene_prompt, path, i, topic)
-    img_paths.append(path)
-
-  build_video(img_paths, "voice.mp3", "subs.srt", "final.mp4")
+  scenes = meta["scenes"][:4]
+  build_video(scenes, "voice.mp3", "subs.srt", "final.mp4")
   upload_to_youtube("final.mp4", meta)
 
   used.append(topic)
