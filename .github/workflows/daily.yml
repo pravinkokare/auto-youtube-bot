@@ -1,0 +1,43 @@
+name: Daily Trending YouTube Short
+
+on:
+  schedule:
+    - cron: '30 3 * * *' # Runs daily at 9:00 AM IST
+  workflow_dispatch:       # Manual "Run workflow" button
+
+permissions:
+  contents: write
+
+jobs:
+  make-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade google-genai edge-tts pillow google-api-python-client google-auth-oauthlib google-auth-httplib2
+
+      - name: Generate and Upload Video
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          YT_TOKEN_JSON: ${{ secrets.YT_TOKEN_JSON }}
+          YT_PRIVACY: private
+        run: python main.py
+
+      - name: Save used_topics.json back to repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add used_topics.json
+          git diff --staged --quiet || git commit -m "Update used topics"
+          git push
