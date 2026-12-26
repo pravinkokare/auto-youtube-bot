@@ -2,11 +2,13 @@ import asyncio
 import json
 import os
 import subprocess
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import edge_tts
 from google import genai
+from google.genai import errors
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
@@ -17,7 +19,10 @@ TRENDS_RSS_URL = "https://trends.google.com/trending/rss?geo=IN"
 USED_TOPICS_FILE = "used_topics.json"
 VOICE = "en-IN-NeerjaNeural"
 PRIVACY_STATUS = os.getenv("YT_PRIVACY", "private")
-GEMINI_MODEL = "gemini-3.6-flash"
+GEMINI_MODELS = [
+    "gemini-3.6-flash",
+    "gemini-2.5-flash",
+]
 # ----------------------------------------
 
 
@@ -49,7 +54,7 @@ def get_trending_topic(used_topics):
   raise RuntimeError("No fresh trending topics found right now.")
 
 
-def generate_script(topic):
+def generate_script(topic, max_retries_per_model=3):
   client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
   prompt = f"""
 Create a high-retention YouTube Short about today's trending topic: "{topic}".
@@ -67,14 +72,36 @@ Return ONLY valid JSON with this exact structure (no markdown fences):
   ]
 }}
 """
-  response = client.models.generate_content(
-      model=GEMINI_MODEL,
-      contents=prompt,
+
+  last_error = None
+  for model_name in GEMINI_MODELS:
+    for attempt in range(max_retries_per_model):
+      try:
+        response = client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config={"response_mime_type": "application/json"},
+        )
+        text = (response.text or "").strip()
+        if text.startswith("```"):
+          text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+        return json.loads(text)
+      except errors.APIError as e:
+        last_error = e
+        if e.code in (429, 503):
+          wait_s = (2**attempt) + (0.25 * attempt)
+          print(
+              f"[{model_name}] Busy ({e.code}) on attempt"
+              f" {attempt + 1}/{max_retries_per_model}; retrying in {wait_s:.1f}s..."
+          )
+          time.sleep(wait_s)
+          continue
+        raise
+
+  raise RuntimeError(
+      f"All Gemini models unavailable after retries for topic '{topic}':"
+      f" {last_error}"
   )
-  text = response.text.strip()
-  if text.startswith("```"):
-    text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-  return json.loads(text)
 
 
 async def generate_voice_and_subs(text, mp3_path, srt_path):
@@ -236,7 +263,12 @@ def main():
   topic = get_trending_topic(used)
   print(f"Selected trending topic: {topic}")
 
-  meta = generate_script(topic)
+  try:
+    meta = generate_script(topic)
+  except RuntimeError as e:
+    print(f"Skipping run due to Gemini unavailability: {e}")
+    return
+
   print(f"Title: {meta['title']}")
 
   asyncio.run(
