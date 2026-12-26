@@ -104,7 +104,19 @@ Return ONLY valid JSON with this exact structure (no markdown fences):
   )
 
 
+def format_srt_time(seconds):
+  ms = max(0, int(round(seconds * 1000)))
+  hours = ms // 3600000
+  ms %= 3600000
+  minutes = ms // 60000
+  ms %= 60000
+  secs = ms // 1000
+  millis = ms % 1000
+  return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
 async def generate_voice_and_subs(text, mp3_path, srt_path):
+  print("Generating voiceover and subtitles...")
   communicate = edge_tts.Communicate(text, VOICE)
   submaker = edge_tts.SubMaker()
   with open(mp3_path, "wb") as audio_file:
@@ -113,11 +125,21 @@ async def generate_voice_and_subs(text, mp3_path, srt_path):
         audio_file.write(chunk["data"])
       elif chunk["type"] == "WordBoundary":
         submaker.feed(chunk)
+
+  srt_content = submaker.get_srt().strip()
+  if not srt_content:
+    duration = get_audio_duration(mp3_path) if os.path.exists(mp3_path) else 30.0
+    clean_text = " ".join(text.split())
+    srt_content = (
+        f"1\n00:00:00,000 --> {format_srt_time(duration)}\n{clean_text}\n"
+    )
+
   with open(srt_path, "w", encoding="utf-8") as sub_file:
-    sub_file.write(submaker.get_srt())
+    sub_file.write(srt_content + "\n")
 
 
 def generate_scene_image(prompt, out_path, index, fallback_title):
+  print(f"Generating scene image {index}...")
   try:
     encoded = urllib.parse.quote(prompt)
     url = (
@@ -125,7 +147,7 @@ def generate_scene_image(prompt, out_path, index, fallback_title):
         "?width=720&height=1280&nologo=true"
     )
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=45) as resp:
+    with urllib.request.urlopen(req, timeout=20) as resp:
       data = resp.read()
     if len(data) > 5000:
       with open(out_path, "wb") as f:
@@ -166,6 +188,7 @@ def get_audio_duration(mp3_path):
 
 
 def build_video(images, mp3_path, srt_path, out_mp4):
+  print("Building video clips...")
   duration = get_audio_duration(mp3_path)
   per_scene = duration / len(images)
   fps = 30
@@ -204,34 +227,39 @@ def build_video(images, mp3_path, srt_path, out_mp4):
     for c in clip_paths:
       f.write(f"file '{c}'\n")
 
-  subprocess.run(
-      [
-          "ffmpeg",
-          "-y",
-          "-f",
-          "concat",
-          "-safe",
-          "0",
-          "-i",
-          "concat.txt",
-          "-i",
-          mp3_path,
-          "-vf",
-          f"subtitles={srt_path}:force_style='FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=80'",
-          "-c:v",
-          "libx264",
-          "-c:a",
-          "aac",
-          "-shortest",
-          "-pix_fmt",
-          "yuv420p",
-          out_mp4,
-      ],
-      check=True,
-  )
+  print("Merging audio, subtitles, and video...")
+  cmd = [
+      "ffmpeg",
+      "-y",
+      "-f",
+      "concat",
+      "-safe",
+      "0",
+      "-i",
+      "concat.txt",
+      "-i",
+      mp3_path,
+  ]
+  if os.path.exists(srt_path) and os.path.getsize(srt_path) > 0:
+    cmd += [
+        "-vf",
+        f"subtitles={srt_path}:force_style='FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=80'",
+    ]
+  cmd += [
+      "-c:v",
+      "libx264",
+      "-c:a",
+      "aac",
+      "-shortest",
+      "-pix_fmt",
+      "yuv420p",
+      out_mp4,
+  ]
+  subprocess.run(cmd, check=True)
 
 
 def upload_to_youtube(mp4_path, meta):
+  print("Uploading video to YouTube...")
   token_info = json.loads(os.environ["YT_TOKEN_JSON"])
   creds = Credentials.from_authorized_user_info(token_info)
   youtube = build("youtube", "v3", credentials=creds)
