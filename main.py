@@ -19,7 +19,16 @@ VOICE = (
     "hi-IN-MadhurNeural"  # Change to "hi-IN-SwaraNeural" for female Hindi voice
 )
 PRIVACY_STATUS = os.getenv("YT_PRIVACY", "private")
-GEMINI_MODELS = ["gemini-3.6-flash", "gemini-2.5-flash"]
+
+# All current free-tier Gemini models (newest/best for animation code first)
+GEMINI_MODELS = [
+    "gemini-helium",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
 # ----------------------------------------
 
 
@@ -30,15 +39,20 @@ def get_client():
 def call_gemini(client, prompt):
   last_err = None
   for model_name in GEMINI_MODELS:
-    for attempt in range(3):
+    for attempt in range(2):
       try:
-        return client.models.generate_content(
+        resp = client.models.generate_content(
             model=model_name, contents=prompt
         )
+        print(f"Used model: {model_name}")
+        return resp
       except Exception as e:
         last_err = e
-        print(f"Gemini {model_name} attempt {attempt + 1} failed: {e}")
-        time.sleep(5 * (attempt + 1))
+        print(f"Model {model_name} attempt {attempt + 1} failed: {e}")
+        # If 404 (not found / unavailable), skip straight to next model
+        if "404" in str(e) or "NOT_FOUND" in str(e):
+          break
+        time.sleep(3)
   raise last_err
 
 
@@ -114,7 +128,7 @@ Strict rules:
    config.frame_width = 9
    config.frame_height = 16
 4. Do NOT use MathTex, Tex, LaTeX, Devanagari characters, or external files/images. Use ONLY Text() (ASCII/English/Hinglish), Rectangle(), Circle(), Arrow(), Line(), RoundedRectangle(), VGroup().
-5. Animate smooth motion (FadeIn, Write, Create, Transform, GrowArrow, Shift, color highlights) matching the key points.
+5. Animate smooth, eye-catching motion (FadeIn, Write, Create, Transform, GrowArrow, Shift, color highlights, subtle pulsing/glowing borders) matching the key points.
 6. Return ONLY raw Python code. No markdown fences, no explanation.
 """
   resp = call_gemini(client, prompt)
@@ -150,155 +164,3 @@ class ShortScene(Scene):
         self.play(FadeIn(title, shift=DOWN), Create(bar))
         self.wait({wait_each:.1f})
         y_positions = [1.5, -0.8, -3.1]
-        for idx, pt in enumerate({points}):
-            box = RoundedRectangle(width=7.5, height=1.5, corner_radius=0.2, fill_color="#1e293b", fill_opacity=1, stroke_color=BLUE, stroke_width=2).move_to(UP * y_positions[idx])
-            txt = Text(pt, font_size=30, color=WHITE).move_to(box.get_center())
-            self.play(GrowFromCenter(box), Write(txt))
-            self.wait({wait_each:.1f})
-        self.wait(1.0)
-"""
-
-
-def find_rendered_mp4(filename):
-  for root, _, files in os.walk("media"):
-    if filename in files:
-      return os.path.join(root, filename)
-  raise FileNotFoundError(f"Could not find rendered {filename}")
-
-
-def render_manim_with_retry(client, topic, meta, duration_sec):
-  error_log = ""
-  for attempt in range(2):
-    code = generate_manim_code(client, topic, meta, duration_sec, error_log)
-    with open("scene.py", "w", encoding="utf-8") as f:
-      f.write(code)
-    result = subprocess.run(
-        [
-            "manim",
-            "-ql",
-            "--format=mp4",
-            "scene.py",
-            "ShortScene",
-            "-o",
-            "raw_anim.mp4",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode == 0:
-      return find_rendered_mp4("raw_anim.mp4")
-    error_log = (result.stderr or result.stdout)[-800:]
-    print(f"Manim attempt {attempt + 1} failed, retrying with AI fix...")
-
-  # Guaranteed fallback animation if AI code failed twice
-  with open("scene.py", "w", encoding="utf-8") as f:
-    f.write(write_fallback_scene(topic, meta, duration_sec))
-  subprocess.run(
-      [
-          "manim",
-          "-ql",
-          "--format=mp4",
-          "scene.py",
-          "ShortScene",
-          "-o",
-          "raw_anim.mp4",
-      ],
-      check=True,
-  )
-  return find_rendered_mp4("raw_anim.mp4")
-
-
-async def generate_voice(text, mp3_path):
-  communicate = edge_tts.Communicate(text, VOICE)
-  await communicate.save(mp3_path)
-
-
-def get_audio_duration(mp3_path):
-  res = subprocess.run(
-      [
-          "ffprobe",
-          "-v",
-          "error",
-          "-show_entries",
-          "format=duration",
-          "-of",
-          "default=noprint_wrappers=1:nokey=1",
-          mp3_path,
-      ],
-      capture_output=True,
-      text=True,
-      check=True,
-  )
-  return float(res.stdout.strip())
-
-
-def merge_audio_video(anim_mp4, voice_mp3, out_mp4):
-  subprocess.run(
-      [
-          "ffmpeg",
-          "-y",
-          "-i",
-          anim_mp4,
-          "-i",
-          voice_mp3,
-          "-c:v",
-          "libx264",
-          "-c:a",
-          "aac",
-          "-shortest",
-          "-pix_fmt",
-          "yuv420p",
-          out_mp4,
-      ],
-      check=True,
-  )
-
-
-def upload_to_youtube(mp4_path, meta):
-  token_info = json.loads(os.environ["YT_TOKEN_JSON"])
-  creds = Credentials.from_authorized_user_info(token_info)
-  youtube = build("youtube", "v3", credentials=creds)
-  body = {
-      "snippet": {
-          "title": meta["title"][:95],
-          "description": meta["description"],
-          "tags": meta.get("tags", ["hindi shorts", "Shorts"]),
-          "categoryId": "22",
-      },
-      "status": {
-          "privacyStatus": PRIVACY_STATUS,
-          "selfDeclaredMadeForKids": False,
-      },
-  }
-  media = MediaFileUpload(mp4_path, chunksize=-1, resumable=True)
-  request = youtube.videos().insert(
-      part="snippet,status", body=body, media_body=media
-  )
-  response = None
-  while response is None:
-    _, response = request.next_chunk()
-  print(f"Uploaded! Video ID: {response['id']}")
-
-
-def main():
-  client = get_client()
-  used = load_used_topics()
-  topic = get_trending_topic(used)
-  print(f"Topic: {topic}")
-
-  meta = generate_script_and_meta(client, topic)
-  print(f"Title: {meta['title']}")
-
-  asyncio.run(generate_voice(meta["narration"], "voice.mp3"))
-  duration = get_audio_duration("voice.mp3")
-
-  anim_mp4 = render_manim_with_retry(client, topic, meta, duration)
-  merge_audio_video(anim_mp4, "voice.mp3", "final.mp4")
-  upload_to_youtube("final.mp4", meta)
-
-  used.append(topic)
-  save_used_topics(used)
-
-
-if __name__ == "__main__":
-  main()
