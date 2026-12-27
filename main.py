@@ -3,6 +3,7 @@ import json
 import os
 import re
 import subprocess
+import time
 import urllib.request
 import xml.etree.ElementTree as ET
 import edge_tts
@@ -14,45 +15,62 @@ from googleapiclient.http import MediaFileUpload
 # ---------------- CONFIG ----------------
 TRENDS_RSS_URL = "https://trends.google.com/trending/rss?geo=IN"
 USED_TOPICS_FILE = "used_topics.json"
-VOICE = "hi-IN-MadhurNeural"  # Change to "hi-IN-SwaraNeural" for female Hindi voice
+VOICE = (
+    "hi-IN-MadhurNeural"  # Change to "hi-IN-SwaraNeural" for female Hindi voice
+)
 PRIVACY_STATUS = os.getenv("YT_PRIVACY", "private")
-GEMINI_MODEL = "gemini-3.6-flash"
+GEMINI_MODELS = ["gemini-3.6-flash", "gemini-2.5-flash"]
 # ----------------------------------------
 
 
 def get_client():
-    return genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+  return genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+
+
+def call_gemini(client, prompt):
+  last_err = None
+  for model_name in GEMINI_MODELS:
+    for attempt in range(3):
+      try:
+        return client.models.generate_content(
+            model=model_name, contents=prompt
+        )
+      except Exception as e:
+        last_err = e
+        print(f"Gemini {model_name} attempt {attempt + 1} failed: {e}")
+        time.sleep(5 * (attempt + 1))
+  raise last_err
 
 
 def load_used_topics():
-    if not os.path.exists(USED_TOPICS_FILE):
-        return []
-    with open(USED_TOPICS_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+  if not os.path.exists(USED_TOPICS_FILE):
+    return []
+  with open(USED_TOPICS_FILE, "r", encoding="utf-8") as f:
+    return json.load(f)
 
 
 def save_used_topics(topics):
-    with open(USED_TOPICS_FILE, "w", encoding="utf-8") as f:
-        json.dump(topics[-200:], f, indent=2, ensure_ascii=False)
+  with open(USED_TOPICS_FILE, "w", encoding="utf-8") as f:
+    json.dump(topics[-200:], f, indent=2, ensure_ascii=False)
 
 
 def get_trending_topic(used_topics):
-    req = urllib.request.Request(
-        TRENDS_RSS_URL, headers={"User-Agent": "Mozilla/5.0"}
-    )
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        xml_data = resp.read()
-    root = ET.fromstring(xml_data)
-    used_lower = {t.lower() for t in used_topics}
-    for item in root.findall(".//item"):
-        title = item.findtext("title", "").strip()
-        if title and title.lower() not in used_lower:
-            return title
-    raise RuntimeError("No fresh trending topics found.")
+  req = urllib.request.Request(
+      TRENDS_RSS_URL, headers={"User-Agent": "Mozilla/5.0"}
+  )
+  with urllib.request.urlopen(req, timeout=20) as resp:
+    xml_data = resp.read()
+  root = ET.fromstring(xml_data)
+  used_lower = {t.lower() for t in used_topics}
+  for item in root.findall(".//item"):
+    title = item.findtext("title", "").strip()
+    if title and title.lower() not in used_lower:
+      return title
+  raise RuntimeError("No fresh trending topics found.")
 
 
 def generate_script_and_meta(client, topic):
-    prompt = f"""
+  prompt = f"""
 Create a punchy 25-to-35 second YouTube Short in Hindi explaining: "{topic}".
 Return ONLY valid JSON (no markdown fences):
 {{
@@ -67,20 +85,21 @@ Return ONLY valid JSON (no markdown fences):
   ]
 }}
 """
-    resp = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
-    text = resp.text.strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-    return json.loads(text)
+  resp = call_gemini(client, prompt)
+  text = resp.text.strip()
+  if text.startswith("```"):
+    text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+  return json.loads(text)
 
 
 def generate_manim_code(client, topic, meta, duration_sec, error_feedback=""):
-    fix_note = (
-        f"\nYour previous code failed with this error:\n{error_feedback}\nFix it completely.\n"
-        if error_feedback
-        else ""
-    )
-    prompt = f"""
+  fix_note = (
+      "\nYour previous code failed with this error:\n"
+      f"{error_feedback}\nFix it completely.\n"
+      if error_feedback
+      else ""
+  )
+  prompt = f"""
 Write a valid Python Manim Community Edition script for a vertical 9:16 YouTube Short.
 Topic: "{topic}"
 On-screen key points (keep in English/Hinglish only): {meta["key_points"]}
@@ -98,22 +117,25 @@ Strict rules:
 5. Animate smooth motion (FadeIn, Write, Create, Transform, GrowArrow, Shift, color highlights) matching the key points.
 6. Return ONLY raw Python code. No markdown fences, no explanation.
 """
-    resp = client.models.generate_content(model=GEMINI_MODEL, contents=prompt)
-    code = resp.text.strip()
-    code = re.sub(r"^```python\s*|^```\s*|\s*```$", "", code).strip()
-    return code
+  resp = call_gemini(client, prompt)
+  code = resp.text.strip()
+  code = re.sub(r"^```python\s*|^```\s*|\s*```$", "", code).strip()
+  return code
 
 
 def write_fallback_scene(topic, meta, duration_sec):
-    safe_topic = topic.encode("ascii", "ignore").decode("ascii").replace('"', "'")[:32] or "Trending Topic"
-    points = [
-        p.encode("ascii", "ignore").decode("ascii").replace('"', "'")[:30]
-        for p in meta.get("key_points", [])[:3]
-    ]
-    if not points:
-        points = ["Key Highlight 1", "Key Highlight 2", "Key Highlight 3"]
-    wait_each = max(1.5, (duration_sec - 2.0) / max(1, len(points) + 1))
-    return f"""from manim import *
+  safe_topic = (
+      topic.encode("ascii", "ignore").decode("ascii").replace('"', "'")[:32]
+      or "Trending Topic"
+  )
+  points = [
+      p.encode("ascii", "ignore").decode("ascii").replace('"', "'")[:30]
+      for p in meta.get("key_points", [])[:3]
+  ]
+  if not points:
+    points = ["Key Highlight 1", "Key Highlight 2", "Key Highlight 3"]
+  wait_each = max(1.5, (duration_sec - 2.0) / max(1, len(points) + 1))
+  return f"""from manim import *
 
 config.pixel_width = 720
 config.pixel_height = 1280
@@ -138,115 +160,145 @@ class ShortScene(Scene):
 
 
 def find_rendered_mp4(filename):
-    for root, _, files in os.walk("media"):
-        if filename in files:
-            return os.path.join(root, filename)
-    raise FileNotFoundError(f"Could not find rendered {filename}")
+  for root, _, files in os.walk("media"):
+    if filename in files:
+      return os.path.join(root, filename)
+  raise FileNotFoundError(f"Could not find rendered {filename}")
 
 
 def render_manim_with_retry(client, topic, meta, duration_sec):
-    error_log = ""
-    for attempt in range(2):
-        code = generate_manim_code(client, topic, meta, duration_sec, error_log)
-        with open("scene.py", "w", encoding="utf-8") as f:
-            f.write(code)
-        result = subprocess.run(
-            ["manim", "-ql", "--format=mp4", "scene.py", "ShortScene", "-o", "raw_anim.mp4"],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode == 0:
-            return find_rendered_mp4("raw_anim.mp4")
-        error_log = (result.stderr or result.stdout)[-800:]
-        print(f"Manim attempt {attempt+1} failed, retrying with AI fix...")
-
-    # Guaranteed fallback animation if AI code failed twice
+  error_log = ""
+  for attempt in range(2):
+    code = generate_manim_code(client, topic, meta, duration_sec, error_log)
     with open("scene.py", "w", encoding="utf-8") as f:
-        f.write(write_fallback_scene(topic, meta, duration_sec))
-    subprocess.run(
-        ["manim", "-ql", "--format=mp4", "scene.py", "ShortScene", "-o", "raw_anim.mp4"],
-        check=True,
+      f.write(code)
+    result = subprocess.run(
+        [
+            "manim",
+            "-ql",
+            "--format=mp4",
+            "scene.py",
+            "ShortScene",
+            "-o",
+            "raw_anim.mp4",
+        ],
+        capture_output=True,
+        text=True,
     )
-    return find_rendered_mp4("raw_anim.mp4")
+    if result.returncode == 0:
+      return find_rendered_mp4("raw_anim.mp4")
+    error_log = (result.stderr or result.stdout)[-800:]
+    print(f"Manim attempt {attempt + 1} failed, retrying with AI fix...")
+
+  # Guaranteed fallback animation if AI code failed twice
+  with open("scene.py", "w", encoding="utf-8") as f:
+    f.write(write_fallback_scene(topic, meta, duration_sec))
+  subprocess.run(
+      [
+          "manim",
+          "-ql",
+          "--format=mp4",
+          "scene.py",
+          "ShortScene",
+          "-o",
+          "raw_anim.mp4",
+      ],
+      check=True,
+  )
+  return find_rendered_mp4("raw_anim.mp4")
 
 
 async def generate_voice(text, mp3_path):
-    communicate = edge_tts.Communicate(text, VOICE)
-    await communicate.save(mp3_path)
+  communicate = edge_tts.Communicate(text, VOICE)
+  await communicate.save(mp3_path)
 
 
 def get_audio_duration(mp3_path):
-    res = subprocess.run(
-        [
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            mp3_path,
-        ],
-        capture_output=True, text=True, check=True,
-    )
-    return float(res.stdout.strip())
+  res = subprocess.run(
+      [
+          "ffprobe",
+          "-v",
+          "error",
+          "-show_entries",
+          "format=duration",
+          "-of",
+          "default=noprint_wrappers=1:nokey=1",
+          mp3_path,
+      ],
+      capture_output=True,
+      text=True,
+      check=True,
+  )
+  return float(res.stdout.strip())
 
 
 def merge_audio_video(anim_mp4, voice_mp3, out_mp4):
-    subprocess.run(
-        [
-            "ffmpeg", "-y",
-            "-i", anim_mp4,
-            "-i", voice_mp3,
-            "-c:v", "libx264",
-            "-c:a", "aac",
-            "-shortest",
-            "-pix_fmt", "yuv420p",
-            out_mp4,
-        ],
-        check=True,
-    )
+  subprocess.run(
+      [
+          "ffmpeg",
+          "-y",
+          "-i",
+          anim_mp4,
+          "-i",
+          voice_mp3,
+          "-c:v",
+          "libx264",
+          "-c:a",
+          "aac",
+          "-shortest",
+          "-pix_fmt",
+          "yuv420p",
+          out_mp4,
+      ],
+      check=True,
+  )
 
 
 def upload_to_youtube(mp4_path, meta):
-    token_info = json.loads(os.environ["YT_TOKEN_JSON"])
-    creds = Credentials.from_authorized_user_info(token_info)
-    youtube = build("youtube", "v3", credentials=creds)
-    body = {
-        "snippet": {
-            "title": meta["title"][:95],
-            "description": meta["description"],
-            "tags": meta.get("tags", ["hindi shorts", "Shorts"]),
-            "categoryId": "22",
-        },
-        "status": {
-            "privacyStatus": PRIVACY_STATUS,
-            "selfDeclaredMadeForKids": False,
-        },
-    }
-    media = MediaFileUpload(mp4_path, chunksize=-1, resumable=True)
-    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    response = None
-    while response is None:
-        _, response = request.next_chunk()
-    print(f"Uploaded! Video ID: {response['id']}")
+  token_info = json.loads(os.environ["YT_TOKEN_JSON"])
+  creds = Credentials.from_authorized_user_info(token_info)
+  youtube = build("youtube", "v3", credentials=creds)
+  body = {
+      "snippet": {
+          "title": meta["title"][:95],
+          "description": meta["description"],
+          "tags": meta.get("tags", ["hindi shorts", "Shorts"]),
+          "categoryId": "22",
+      },
+      "status": {
+          "privacyStatus": PRIVACY_STATUS,
+          "selfDeclaredMadeForKids": False,
+      },
+  }
+  media = MediaFileUpload(mp4_path, chunksize=-1, resumable=True)
+  request = youtube.videos().insert(
+      part="snippet,status", body=body, media_body=media
+  )
+  response = None
+  while response is None:
+    _, response = request.next_chunk()
+  print(f"Uploaded! Video ID: {response['id']}")
 
 
 def main():
-    client = get_client()
-    used = load_used_topics()
-    topic = get_trending_topic(used)
-    print(f"Topic: {topic}")
+  client = get_client()
+  used = load_used_topics()
+  topic = get_trending_topic(used)
+  print(f"Topic: {topic}")
 
-    meta = generate_script_and_meta(client, topic)
-    print(f"Title: {meta['title']}")
+  meta = generate_script_and_meta(client, topic)
+  print(f"Title: {meta['title']}")
 
-    asyncio.run(generate_voice(meta["narration"], "voice.mp3"))
-    duration = get_audio_duration("voice.mp3")
+  asyncio.run(generate_voice(meta["narration"], "voice.mp3"))
+  duration = get_audio_duration("voice.mp3")
 
-    anim_mp4 = render_manim_with_retry(client, topic, meta, duration)
-    merge_audio_video(anim_mp4, "voice.mp3", "final.mp4")
-    upload_to_youtube("final.mp4", meta)
+  anim_mp4 = render_manim_with_retry(client, topic, meta, duration)
+  merge_audio_video(anim_mp4, "voice.mp3", "final.mp4")
+  upload_to_youtube("final.mp4", meta)
 
-    used.append(topic)
-    save_used_topics(used)
+  used.append(topic)
+  save_used_topics(used)
 
 
 if __name__ == "__main__":
-    main()
+  main()
